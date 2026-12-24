@@ -1,0 +1,67 @@
+# Headless replication image for "Current-Based Impedance Control for Interacting with Mobile
+# Manipulators" (IROS 2024): ROS 1 Noetic, CPU only, no window needed.
+#
+# Build (from the repository root):
+#   docker build -f docker/Dockerfile.demo -t mmcompliance:demo .
+# Run (simulation tests of the arm and base controllers and the calibration, about 12 minutes):
+#   docker run --rm mmcompliance:demo
+# Run the authors' own "roslaunch launcher simulation.launch" on a virtual display:
+#   docker run --rm mmcompliance:demo bash docker/demo/ros_check.bash
+# Keep the CSV files, the figure and the JSON summary:
+#   docker run --rm -e OUT_DIR=/out -v "$PWD/out:/out" mmcompliance:demo   (out/ writable by uid 1000)
+#
+# Differences from docker/Dockerfile (which is unchanged): get-pip.py for Python 3.8, pinned pip
+# packages, submodules fetched over https at the recorded commits, and the three manual build steps
+# of docs/installation.md (Dingo driver, symbolics, ROS workspace) done in the image.
+FROM ros:noetic
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get -o Acquire::Retries=5 update \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+        build-essential ca-certificates cmake curl libboost-thread-dev libboost-system-dev \
+        python3-dev python3-distutils \
+    && rm -rf /var/lib/apt/lists/*
+RUN apt-get -o Acquire::Retries=5 update \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+        ros-noetic-tf ros-noetic-diagnostic-updater ros-noetic-geometry-msgs \
+        libgl1 libgl1-mesa-dri libglib2.0-0 libsm6 libxext6 libxrandr2 libxinerama1 libxcursor1 \
+        libxi6 xvfb xauth xdotool wmctrl \
+    && rm -rf /var/lib/apt/lists/*
+
+# bootstrap.pypa.io/get-pip.py no longer supports Python 3.8:
+RUN curl -fsSL --retry 5 https://bootstrap.pypa.io/pip/3.8/get-pip.py -o /root/get-pip.py \
+    && python3 /root/get-pip.py "pip<25.1" && rm /root/get-pip.py
+
+COPY docker/kortex_api-2.6.0.post3-py3-none-any.whl /opt/wheels/
+# The wheel asks for protobuf 3.5.1; upstream installs 3.20.0 afterwards.
+RUN pip install --no-cache-dir --retries 10 --timeout 60 \
+        protobuf==3.20.0 setuptools==58.2.0 deprecated==1.2.7 numpy==1.24.4 scipy==1.10.1 \
+        pandas==2.0.3 matplotlib==3.7.5 \
+    && pip install --no-cache-dir --no-deps /opt/wheels/kortex_api-2.6.0.post3-py3-none-any.whl
+RUN pip install --no-cache-dir --retries 10 --timeout 60 \
+        mujoco==3.1.6 dearpygui==1.11.1 dearpygui_ext==0.9.5
+# Upstream's pin3x-jnrh2023 cannot be installed any more: it needs cmeel-boost 1.81.0, which is no longer
+# on PyPI. pin 2.7.0 (named "pin" in requirements_core.txt) has the functions that the calibration uses.
+# Only control/symbolics/generate.py needs pinocchio.casadi; its output (*.c) is in the repository.
+RUN pip install --no-cache-dir --retries 10 --timeout 60 pin==2.7.0 casadi==3.6.3 numpy==1.24.4
+
+RUN useradd -m -u 1000 dingo
+COPY --chown=dingo:dingo . /home/dingo/compliant-control
+WORKDIR /home/dingo/compliant-control
+
+# Submodules at the commits recorded in the repository:
+RUN fetch() { mkdir -p "$3" && curl -fsSL --retry 5 "https://codeload.github.com/$1/tar.gz/$2" \
+        | tar xz --strip-components=1 -C "$3"; } \
+    && fetch pybind/pybind11 76b7f53649580b66b559752de6a39d98477ff1da cpp/pybind11 \
+    && fetch tud-amr/vicon_bridge 7c4e22be47d8b9f806e0004ae52d2ce5ede2d735 ros/noetic/src/vicon_bridge \
+    && chown -R dingo:dingo /home/dingo
+
+RUN pip install --no-cache-dir --no-deps -e python
+USER dingo
+# docs/installation.md: Dingo driver, symbolic functions, ROS workspace.
+RUN cd cpp && MAKEFLAGS=-j2 bash build && test -f ../python/compliant_control/dingo/lib/dingo_driver.so
+RUN cd python/compliant_control/control/symbolics && bash compile && ls ./*.so
+RUN . /opt/ros/noetic/setup.sh && cd ros/noetic && catkin_make -j2
+
+ENV PYTHONUNBUFFERED=1 ROSCONSOLE_STDOUT_LINE_BUFFERED=1 MPLBACKEND=Agg
+CMD ["bash", "docker/demo/run_demo.bash"]
